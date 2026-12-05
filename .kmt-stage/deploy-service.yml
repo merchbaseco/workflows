@@ -1,0 +1,166 @@
+name: Deploy service
+
+on:
+  workflow_call:
+    inputs:
+      sha:
+        description: 40-character lowercase commit to deploy. The caller resolves it.
+        required: true
+        type: string
+      explicit_ref:
+        description: Allow a SHA that is not a descendant of the production checkout.
+        required: false
+        type: boolean
+        default: false
+      production_checkout:
+        description: Absolute path of the git checkout on the runner.
+        required: true
+        type: string
+      deploy_command:
+        description: Command run in the production checkout after install.
+        required: true
+        type: string
+      install_command:
+        description: Install command run before deploy.
+        required: false
+        type: string
+        default: "bun install --frozen-lockfile"
+      health_urls:
+        description: Space-separated URLs. Each body must include "status":"ok" and "revision":"<sha>".
+        required: true
+        type: string
+      health_timeout_seconds:
+        description: Seconds to poll health URLs before failing.
+        required: false
+        type: number
+        default: 180
+      runner:
+        description: runs-on value for the deploy job.
+        required: false
+        type: string
+        default: self-hosted
+    secrets:
+      GH_DEPLOY_AGENT_PRODUCTION_OP_TOKEN:
+        description: 1Password token for the production deploy agent.
+        required: true
+
+permissions:
+  contents: read
+  packages: read
+
+jobs:
+  trigger-guard:
+    name: Refuse untrusted triggers
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    permissions: {}
+    steps:
+      - name: Require a manual run or a Quality run from a push to this repo
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          RUN_EVENT: ${{ github.event.workflow_run.event }}
+          RUN_REPO: ${{ github.event.workflow_run.head_repository.full_name }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT_NAME" = workflow_dispatch ]; then exit 0; fi
+          if [ "$EVENT_NAME" = workflow_run ] && [ "$RUN_EVENT" = push ] && [ "$RUN_REPO" = "$REPO" ]; then exit 0; fi
+          echo "Refusing to deploy: trigger is event=$EVENT_NAME workflow_run.event=${RUN_EVENT:-none} head_repository=${RUN_REPO:-none}; only workflow_dispatch or a workflow_run from a push to $REPO may deploy." >&2
+          exit 1
+
+  deploy:
+    name: Deploy
+    needs: trigger-guard
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: read
+    outputs:
+      deployed: ${{ steps.sync.outputs.deployed }}
+      sha: ${{ steps.sync.outputs.sha }}
+    steps:
+      - name: Sync the deployment checkout
+        id: sync
+        working-directory: ${{ inputs.production_checkout }}
+        env:
+          TARGET_SHA: ${{ inputs.sha }}
+          EXPLICIT_REF: ${{ inputs.explicit_ref }}
+        run: |
+          set -euo pipefail
+          if ! printf '%s' "$TARGET_SHA" | grep -Eq '^[0-9a-f]{40}$'; then
+            echo "Target must be a 40-character lowercase SHA." >&2
+            exit 1
+          fi
+          git fetch origin "$TARGET_SHA"
+          if [ "$(git rev-parse --is-shallow-repository)" = true ]; then git fetch --unshallow origin; fi
+          # workflow_run branches:[main] matches a PR head named main, including forks.
+          # Only SHAs already on origin/main may deploy (explicit_ref rollbacks included).
+          # Runs after unshallow so merge-base sees full history.
+          git fetch origin +refs/heads/main:refs/remotes/origin/main
+          if ! git merge-base --is-ancestor "$TARGET_SHA" origin/main; then
+            echo "Refusing $TARGET_SHA: it is not an ancestor of origin/main." >&2
+            exit 1
+          fi
+          if [ "$EXPLICIT_REF" != true ] && ! git merge-base --is-ancestor HEAD "$TARGET_SHA"; then
+            echo "Skipping $TARGET_SHA. It is not a descendant of production $(git rev-parse HEAD)."
+            printf 'decision=skip\ndeployed=false\nsha=%s\n' "$TARGET_SHA" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if git merge-base --is-ancestor HEAD "$TARGET_SHA"; then
+            git merge --ff-only "$TARGET_SHA"
+          else
+            git reset --keep "$TARGET_SHA"
+          fi
+          test "$(git rev-parse HEAD)" = "$TARGET_SHA"
+          printf 'decision=deploy\ndeployed=true\nsha=%s\n' "$TARGET_SHA" >> "$GITHUB_OUTPUT"
+
+      - name: Install dependencies
+        if: steps.sync.outputs.decision != 'skip'
+        working-directory: ${{ inputs.production_checkout }}
+        timeout-minutes: 5
+        env:
+          MERCHBASE_GITHUB_NPM_TOKEN: ${{ github.token }}
+          INSTALL_COMMAND: ${{ inputs.install_command }}
+        run: bash --noprofile --norc -eo pipefail -c "$INSTALL_COMMAND"
+
+      - name: Deploy
+        if: steps.sync.outputs.decision != 'skip'
+        working-directory: ${{ inputs.production_checkout }}
+        env:
+          DEPLOY_AGENT_PRODUCTION_OP_TOKEN: ${{ secrets.GH_DEPLOY_AGENT_PRODUCTION_OP_TOKEN }}
+          MERCHBASE_GITHUB_NPM_TOKEN: ${{ github.token }}
+          DEPLOY_COMMAND: ${{ inputs.deploy_command }}
+        run: bash --noprofile --norc -eo pipefail -c "$DEPLOY_COMMAND"
+
+      - name: Verify health
+        if: steps.sync.outputs.decision != 'skip'
+        env:
+          HEALTH_URLS: ${{ inputs.health_urls }}
+          HEALTH_TIMEOUT_SECONDS: ${{ inputs.health_timeout_seconds }}
+          HEALTH_REVISION: ${{ steps.sync.outputs.sha }}
+        run: |
+          set -euo pipefail
+          deadline=$((SECONDS + HEALTH_TIMEOUT_SECONDS))
+          read -ra urls <<< "$HEALTH_URLS"
+          if [ "${#urls[@]}" -eq 0 ]; then
+            echo "health_urls is empty." >&2
+            exit 1
+          fi
+          while true; do
+            ok=true
+            for url in "${urls[@]}"; do
+              body=$(curl --silent --show-error --max-time 20 "$url" || true)
+              printf '%s' "$body" | grep -q '"status":"ok"' || ok=false
+              printf '%s' "$body" | grep -Fq "\"revision\":\"${HEALTH_REVISION}\"" || ok=false
+            done
+            if [ "$ok" = true ]; then
+              echo "Health converged on ${HEALTH_REVISION}."
+              exit 0
+            fi
+            if [ "$SECONDS" -ge "$deadline" ]; then
+              echo "Health did not converge on ${HEALTH_REVISION}." >&2
+              exit 1
+            fi
+            sleep 5
+          done
