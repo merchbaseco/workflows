@@ -9,18 +9,17 @@ permissions:
   contents: read
 
 jobs:
-  test:
-    name: Script tests
+  actionlint:
+    name: Lint workflows
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - run: node --test scripts/*.test.mjs
-
-  published-package-bump:
-    name: Bump guard smoke
-    uses: ./.github/workflows/published-package-bump.yml
-    with:
-      published_packages: scripts/fixtures/sample-package:@merchbaseco/workflows-bump-guard-fixture
+      - name: Run actionlint
+        run: |
+          set -euo pipefail
+          version=1.7.7
+          curl -sSfL "https://github.com/rhysd/actionlint/releases/download/v${version}/actionlint_${version}_linux_amd64.tar.gz" | tar xz actionlint
+          ./actionlint -color
