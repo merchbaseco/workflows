@@ -6,7 +6,7 @@ Shared GitHub Actions for Merchbase services on the Mac mini.
 
 It then updates a checkout that already exists on the runner. A shallow repo is unshallowed once. It then refreshes `origin/main` and refuses any SHA that is not an ancestor of `origin/main`, including when `explicit_ref` is true. A descendant SHA is fast-forwarded. Any other SHA is applied with `git reset --keep` when `explicit_ref` is true, and skipped otherwise. Health URLs must then return `"status":"ok"` and `"revision":"<sha>"`.
 
-Pass `secrets: inherit`. The caller grants `contents: read` and `packages: read`. The deploy job maps `GH_DEPLOY_AGENT_PRODUCTION_OP_TOKEN` to `DEPLOY_AGENT_PRODUCTION_OP_TOKEN` and exposes `github.token` as `MERCHBASE_GITHUB_NPM_TOKEN` to the install and deploy commands.
+The deploy job runs in the caller repository's `production` environment. Give that environment a deployment-branch policy of `main` only and store `GH_DEPLOY_AGENT_PRODUCTION_OP_TOKEN` there as an environment secret, not as a repository secret. Pull-request jobs then cannot read the token. The job fails before it touches the checkout when the environment has no token. Pass the token by name (`GH_DEPLOY_AGENT_PRODUCTION_OP_TOKEN: ${{ secrets.GH_DEPLOY_AGENT_PRODUCTION_OP_TOKEN }}`) rather than `secrets: inherit`. GitHub accepts the name even when the secret exists only in the environment, and the deploy job receives the environment's value. The caller grants `contents: read` and `packages: read`. The deploy job maps the token to `DEPLOY_AGENT_PRODUCTION_OP_TOKEN` and exposes `github.token` as `MERCHBASE_GITHUB_NPM_TOKEN` to the install and deploy commands.
 
 This workflow does not publish packages. MerchBase no longer publishes to npm.
 
@@ -46,7 +46,8 @@ jobs:
   deploy:
     needs: resolve
     uses: merchbaseco/workflows/.github/workflows/deploy-service.yml@v1
-    secrets: inherit
+    secrets:
+      GH_DEPLOY_AGENT_PRODUCTION_OP_TOKEN: ${{ secrets.GH_DEPLOY_AGENT_PRODUCTION_OP_TOKEN }}
     with:
       sha: ${{ needs.resolve.outputs.sha }}
       explicit_ref: ${{ needs.resolve.outputs.explicit_ref == 'true' }}

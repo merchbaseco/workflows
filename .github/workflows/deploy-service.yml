@@ -40,6 +40,8 @@ on:
         type: string
         default: self-hosted
     secrets:
+      # Pass it by name. GitHub resolves it from the caller's `production`
+      # environment secret, because the deploy job below sets that environment.
       GH_DEPLOY_AGENT_PRODUCTION_OP_TOKEN:
         description: 1Password token for the production deploy agent.
         required: true
@@ -73,6 +75,9 @@ jobs:
     needs: trigger-guard
     runs-on: ${{ inputs.runner }}
     timeout-minutes: 30
+    # Callers keep the production 1Password token as a `production` environment
+    # secret limited to main, so no pull-request run can read it.
+    environment: production
     permissions:
       contents: read
       packages: read
@@ -80,6 +85,16 @@ jobs:
       deployed: ${{ steps.sync.outputs.deployed }}
       sha: ${{ steps.sync.outputs.sha }}
     steps:
+      # Fail before touching the deployment checkout when the token is missing.
+      - name: Require the production token from the environment
+        env:
+          DEPLOY_AGENT_PRODUCTION_OP_TOKEN: ${{ secrets.GH_DEPLOY_AGENT_PRODUCTION_OP_TOKEN }}
+        run: |
+          if [ -z "${DEPLOY_AGENT_PRODUCTION_OP_TOKEN}" ]; then
+            echo "GH_DEPLOY_AGENT_PRODUCTION_OP_TOKEN is not set in this repository's production environment." >&2
+            exit 1
+          fi
+
       - name: Sync the deployment checkout
         id: sync
         working-directory: ${{ inputs.production_checkout }}
